@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <process.h>
 
 #include <devioctl.h>
 #include <hidclass.h>
@@ -7,7 +8,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdlib.h>
 
 #include "board/config.h"
 #include "board/guid.h"
@@ -69,6 +69,8 @@ static HRESULT io4_ioctl_get_manufacturer_string(struct irp *irp);
 static HRESULT io4_ioctl_get_product_string(struct irp *irp);
 
 static HRESULT io4_async_poll(void *ctx, struct irp *irp);
+static void io4_start_sampler(void);
+static unsigned int __stdcall io4_sampler_thread_proc(void *ctx);
 
 /* Device node path must contain substring "vid_0ca3" (case-insensitive). */
 static const wchar_t io4_path[] = L"$io4\\vid_0ca3";
@@ -100,6 +102,9 @@ static struct async io4_async;
 static uint8_t io4_system_status;
 static const struct io4_ops *io4_ops;
 static void *io4_ops_ctx;
+static CRITICAL_SECTION io4_state_lock;
+static HANDLE io4_sampler_thread;
+static HRESULT io4_poll_hr;
 static struct io4_state prev_state;
 
 HRESULT io4_hook_init(
@@ -132,6 +137,9 @@ HRESULT io4_hook_init(
     io4_ops = ops;
     io4_ops_ctx = ctx;
     io4_system_status = 0x02; /* idk */
+    InitializeCriticalSection(&io4_state_lock);
+    io4_sampler_thread = NULL;
+    io4_poll_hr = S_OK;
     memset(&prev_state, 0, sizeof(prev_state));
     iohook_push_handler(io4_handle_irp);
 
@@ -170,6 +178,8 @@ static HRESULT io4_handle_open(struct irp *irp)
 
     dprintf("USB I/O: Device opened\n");
     irp->fd = io4_fd;
+    /* 延迟到设备打开后启动采样线程，确保游戏侧 <game>_io4_hook_init 已完成 dll.init() */
+    io4_start_sampler();
 
     return S_OK;
 }
@@ -187,6 +197,8 @@ static HRESULT io4_handle_read(struct irp *irp)
        call returns an async operation in progress. We have to return and then
        signal the OVERLAPPED event object "a little bit later" in order to avoid
        an infinite loop. */
+
+    io4_start_sampler();
 
     return async_submit(&io4_async, irp, io4_async_poll);
 }
@@ -213,7 +225,9 @@ static HRESULT io4_handle_write(struct irp *irp)
         dprintf("USB I/O: Set comm timeout\n");
 
         // Ongeki Summer expects the system status to be 0x30 at this point
+        EnterCriticalSection(&io4_state_lock);
         io4_system_status = 0x30;
+        LeaveCriticalSection(&io4_state_lock);
 
         return S_OK;
 
@@ -221,13 +235,17 @@ static HRESULT io4_handle_write(struct irp *irp)
         dprintf("USB I/O: Set sampling count\n");
 
         // Ongeki Summer expects the system status to be 0x30 at this point
+        EnterCriticalSection(&io4_state_lock);
         io4_system_status = 0x30;
+        LeaveCriticalSection(&io4_state_lock);
 
         return S_OK;
 
     case IO4_CMD_CLEAR_BOARD_STATUS:
         dprintf("USB I/O: Clear board status\n");
+        EnterCriticalSection(&io4_state_lock);
         io4_system_status = 0x00;
+        LeaveCriticalSection(&io4_state_lock);
 
         return S_OK;
 
@@ -327,39 +345,89 @@ static HRESULT io4_ioctl_get_product_string(struct irp *irp)
     return S_OK;
 }
 
+static void io4_start_sampler(void)
+{
+    HANDLE thread;
+
+    EnterCriticalSection(&io4_state_lock);
+
+    if (io4_sampler_thread == NULL) {
+        thread = (HANDLE) _beginthreadex(
+                NULL,
+                0,
+                io4_sampler_thread_proc,
+                NULL,
+                0,
+                NULL);
+
+        if (thread != NULL) {
+            io4_sampler_thread = thread;
+        } else {
+            dprintf("USB I/O: Failed to start sampler thread\n");
+        }
+    }
+
+    LeaveCriticalSection(&io4_state_lock);
+}
+
+static unsigned int __stdcall io4_sampler_thread_proc(void *ctx)
+{
+    struct io4_state state;
+    HRESULT hr;
+
+    /* 切分辨率时 USER32 可能被 win32k 锁阻塞数百毫秒，
+       因此把焦点检测与输入轮询放在独立线程，且绝不在持锁状态调用它们 */
+    for (;;) {
+        fgdet_poll();
+
+        if (fgdet_in_foreground()) { // returns true if fgdet is not enabled
+            memset(&state, 0, sizeof(state));
+            hr = io4_ops->poll(io4_ops_ctx, &state);
+
+            EnterCriticalSection(&io4_state_lock);
+            io4_poll_hr = hr;
+
+            if (SUCCEEDED(hr)) {
+                memcpy(&prev_state, &state, sizeof(state));
+            }
+
+            LeaveCriticalSection(&io4_state_lock);
+        }
+
+        Sleep(4);
+    }
+
+    return 0;
+}
+
 static HRESULT io4_async_poll(void *ctx, struct irp *irp)
 {
     struct io4_report_in in;
     struct io4_state state;
+    uint8_t system_status;
     HRESULT hr;
     size_t i;
 
-    /* Delay long enough for the instigating thread in amdaemon to be satisfied
-       that all queued-up reports have been drained. */
+    /* 让出一次时间片，避免脱离 USER32 后回包过快与 amdaemon 非阻塞轮询竞争导致单 tick 重读，
+       同时不使用 Sleep(1) 以免未传 -f 时受 15.6ms 默认时钟粒度影响 */
+    SwitchToThread();
 
-    // Sleep(1);
+    /* 仅读取最近一次快照，避免切分辨率阻塞异步 HID ReadFile 触发 amdaemon Error 6401 */
+    EnterCriticalSection(&io4_state_lock);
+    state = prev_state;
+    system_status = io4_system_status;
+    hr = io4_poll_hr;
+    LeaveCriticalSection(&io4_state_lock);
 
-    /* Call into ops to poll the underlying inputs */
-
-    fgdet_poll();
-    if (fgdet_in_foreground()) { // returns true if fgdet is not enabled
-        memset(&state, 0, sizeof(state));
-        hr = io4_ops->poll(io4_ops_ctx, &state);
-
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        memcpy(&prev_state, &state, sizeof(state));
-    } else {
-        state = prev_state; // if we're unfocused, freeze the current input
+    if (FAILED(hr)) {
+        return hr;
     }
 
     /* Construct IN report. Values are all little-endian, unlike JVS. */
 
     memset(&in, 0, sizeof(in));
     in.report_id = 0x01;
-    in.system_status = io4_system_status;
+    in.system_status = system_status;
 
     for (i = 0 ; i < 8 ; i++) {
         in.adcs[i] = state.adcs[i];
