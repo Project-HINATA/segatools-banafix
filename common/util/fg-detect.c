@@ -19,7 +19,7 @@ static HWND get_window(){
 
     // try detecting the window
 	HWND hwnd = GetForegroundWindow();
-	if (GetWindowTextW(hwnd, scanned_title, sizeof(scanned_title)) == 0) {
+	if (GetWindowTextW(hwnd, scanned_title, sizeof(scanned_title) / sizeof(scanned_title[0])) == 0) {
 	    return NULL;
 	}
     if (partial_match) {
